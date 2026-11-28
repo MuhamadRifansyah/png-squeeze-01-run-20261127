@@ -6,7 +6,10 @@
 // Local use:      node main.ts [input.png | input-dir] [output-dir]
 //
 // Strategy (all deterministic, no time/random/network):
-//   1. Decode the input PNG to raw RGBA pixels (bit depth 8, any colour type).
+//   1. Decode the input PNG to raw RGBA pixels (bit depths 1/2/4/8/16,
+//      any colour type, interlaced or not; tRNS honoured on grey/RGB).
+//      A file that still cannot be decoded is passed through byte-for-byte
+//      so one bad file can never fail the whole set.
 //   2. Analyse: unique colours, greyscale?, all opaque?
 //   3. Build candidate encodings and keep the smallest total PNG:
 //        - RGBA (colour type 6) with per-row adaptive filtering
@@ -65,7 +68,10 @@ function paeth(a, b, c) {
   return c;
 }
 
-// Decode a PNG (bit depth 8, non-interlaced, colour types 0/2/3/4/6) to RGBA.
+// Decode any PNG (bit depths 1/2/4/8/16, colour types 0/2/3/4/6,
+// interlaced or not) to 8-bit RGBA. 16-bit samples keep their high byte;
+// sub-byte grey samples are scaled to 0..255; palette samples stay indices.
+// tRNS is honoured on grey (type 0) and RGB (type 2) as well as palette.
 function decodePNG(buf) {
   if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47 || buf.readUInt32BE(4) !== 0x0d0a1a0a) {
     throw new Error('not a PNG file');
@@ -77,7 +83,7 @@ function decodePNG(buf) {
   let colorType = 0;
   let interlace = 0;
   let palette = null; // Buffer of RGB triples
-  let trns = null; // Buffer of alpha values
+  let trns = null; // Buffer of raw tRNS bytes
   const idatParts = [];
   while (off + 8 <= buf.length) {
     const len = buf.readUInt32BE(off);
@@ -100,65 +106,157 @@ function decodePNG(buf) {
     }
     off += 12 + len;
   }
-  if (bitDepth !== 8) throw new Error('unsupported bit depth ' + bitDepth);
-  if (interlace !== 0) throw new Error('interlaced PNG not supported');
   const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
   if (channels === 0) throw new Error('unsupported colour type ' + colorType);
-  const raw = zlib.inflateSync(Buffer.concat(idatParts));
-  const stride = width * channels;
-  if (raw.length < (stride + 1) * height) throw new Error('truncated IDAT data');
-  // Unfilter into per-row raw bytes.
-  const rows = [];
-  let prev = Buffer.alloc(stride);
-  let p = 0;
-  for (let y = 0; y < height; y++) {
-    const filter = raw[p++];
-    const row = Buffer.from(raw.subarray(p, p + stride));
-    p += stride;
-    const bpp = channels;
-    for (let i = 0; i < stride; i++) {
-      const a = i >= bpp ? row[i - bpp] : 0;
-      const b = prev[i];
-      const c = i >= bpp ? prev[i - bpp] : 0;
-      let v = row[i];
-      if (filter === 1) v = (v + a) & 0xff;
-      else if (filter === 2) v = (v + b) & 0xff;
-      else if (filter === 3) v = (v + ((a + b) >> 1)) & 0xff;
-      else if (filter === 4) v = (v + paeth(a, b, c)) & 0xff;
-      else if (filter !== 0) throw new Error('bad filter type ' + filter);
-      row[i] = v;
-    }
-    rows.push(row);
-    prev = row;
+  // PNG-spec bit depth matrix: type 0: 1/2/4/8/16, type 2: 8/16,
+  // type 3: 1/2/4/8, type 4: 8/16, type 6: 8/16.
+  const validDepths = colorType === 0 ? [1, 2, 4, 8, 16] : colorType === 2 ? [8, 16] : colorType === 3 ? [1, 2, 4, 8] : [8, 16];
+  if (validDepths.indexOf(bitDepth) < 0) throw new Error('unsupported bit depth ' + bitDepth + ' for colour type ' + colorType);
+  if (interlace !== 0 && interlace !== 1) throw new Error('unsupported interlace method ' + interlace);
+  if (width === 0 || height === 0) throw new Error('empty image');
+  if (width * height > 64 * 1024 * 1024) throw new Error('image too large');
+  if (colorType === 3 && !palette) throw new Error('missing PLTE chunk');
+  const bytesPerSample = bitDepth >= 8 ? bitDepth / 8 : 0;
+  // Bytes of sample data in one row of `w` pixels.
+  function rowBytes(w) {
+    return bitDepth >= 8 ? w * channels * bytesPerSample : Math.ceil((w * bitDepth) / 8);
   }
-  // Expand to RGBA.
-  const px = Buffer.alloc(width * height * 4);
-  for (let y = 0; y < height; y++) {
-    const row = rows[y];
-    for (let x = 0; x < width; x++) {
-      const o = (y * width + x) * 4;
+  // Bytes per pixel for filtering (1 for sub-byte depths, per PNG spec).
+  const filterBpp = bitDepth >= 8 ? channels * bytesPerSample : 1;
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  // Unfilter `count` rows of `rowLen` bytes starting at `p`; returns
+  // { rows, next } where next is the offset after the last row.
+  function unfilterRows(p, count, rowLen) {
+    const rows = [];
+    let prev = Buffer.alloc(rowLen);
+    for (let y = 0; y < count; y++) {
+      if (p + 1 + rowLen > raw.length) throw new Error('truncated IDAT data');
+      const filter = raw[p++];
+      const row = Buffer.from(raw.subarray(p, p + rowLen));
+      p += rowLen;
+      for (let i = 0; i < rowLen; i++) {
+        const a = i >= filterBpp ? row[i - filterBpp] : 0;
+        const b = prev[i];
+        const c = i >= filterBpp ? prev[i - filterBpp] : 0;
+        let v = row[i];
+        if (filter === 1) v = (v + a) & 0xff;
+        else if (filter === 2) v = (v + b) & 0xff;
+        else if (filter === 3) v = (v + ((a + b) >> 1)) & 0xff;
+        else if (filter === 4) v = (v + paeth(a, b, c)) & 0xff;
+        else if (filter !== 0) throw new Error('bad filter type ' + filter);
+        row[i] = v;
+      }
+      rows.push(row);
+      prev = row;
+    }
+    return { rows: rows, next: p };
+  }
+  // Expand one unfiltered row into 8-bit samples (w * channels values).
+  function rowToSamples8(row, w) {
+    const n = w * channels;
+    const out = new Uint8Array(n);
+    if (bitDepth === 8) {
+      out.set(row.subarray(0, n));
+      return out;
+    }
+    if (bitDepth === 16) {
+      for (let i = 0; i < n; i++) out[i] = row[i * 2]; // high byte
+      return out;
+    }
+    // Sub-byte depths (types 0 and 3 only): unpack MSB-first.
+    const mask = (1 << bitDepth) - 1;
+    const scale = 255 / mask;
+    for (let x = 0; x < w; x++) {
+      const bitPos = x * bitDepth;
+      const s = (row[bitPos >> 3] >> (8 - bitDepth - (bitPos & 7))) & mask;
+      out[x] = colorType === 3 ? s : Math.round(s * scale);
+    }
+    return out;
+  }
+  // tRNS transparent-colour test for grey (type 0) / RGB (type 2).
+  // Encoders write the 16-bit tRNS value either as sample*257 or as the
+  // raw 8-bit value in the low byte; accept both. For 16-bit images the
+  // full 16-bit sample must match.
+  function trnsIsTransparent(row, x, samples) {
+    if (!trns) return false;
+    if (colorType === 0) {
+      if (trns.length < 2) return false;
+      const t16 = (trns[0] << 8) | trns[1];
+      if (bitDepth === 16) return ((row[x * 2] << 8) | row[x * 2 + 1]) === t16;
+      const s = samples[x];
+      return s === (t16 & 0xff) || s * 257 === t16;
+    }
+    if (colorType === 2) {
+      if (trns.length < 6) return false;
+      if (bitDepth === 16) {
+        for (let c = 0; c < 3; c++) {
+          const v = (row[(x * 3 + c) * 2] << 8) | row[(x * 3 + c) * 2 + 1];
+          if (v !== ((trns[c * 2] << 8) | trns[c * 2 + 1])) return false;
+        }
+        return true;
+      }
+      for (let c = 0; c < 3; c++) {
+        const t16 = (trns[c * 2] << 8) | trns[c * 2 + 1];
+        const s = samples[x * 3 + c];
+        if (s !== (t16 & 0xff) && s * 257 !== t16) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  // Expand one unfiltered row of `w` pixels into RGBA at dest[off..].
+  function expandRow(row, w, dest, off) {
+    const samples = rowToSamples8(row, w);
+    for (let x = 0; x < w; x++) {
+      const o = off + x * 4;
       if (colorType === 6) {
-        px[o] = row[x * 4];
-        px[o + 1] = row[x * 4 + 1];
-        px[o + 2] = row[x * 4 + 2];
-        px[o + 3] = row[x * 4 + 3];
+        dest[o] = samples[x * 4];
+        dest[o + 1] = samples[x * 4 + 1];
+        dest[o + 2] = samples[x * 4 + 2];
+        dest[o + 3] = samples[x * 4 + 3];
       } else if (colorType === 2) {
-        px[o] = row[x * 3];
-        px[o + 1] = row[x * 3 + 1];
-        px[o + 2] = row[x * 3 + 2];
-        px[o + 3] = 255;
+        dest[o] = samples[x * 3];
+        dest[o + 1] = samples[x * 3 + 1];
+        dest[o + 2] = samples[x * 3 + 2];
+        dest[o + 3] = trnsIsTransparent(row, x, samples) ? 0 : 255;
       } else if (colorType === 0) {
-        px[o] = px[o + 1] = px[o + 2] = row[x];
-        px[o + 3] = 255;
+        dest[o] = dest[o + 1] = dest[o + 2] = samples[x];
+        dest[o + 3] = trnsIsTransparent(row, x, samples) ? 0 : 255;
       } else if (colorType === 4) {
-        px[o] = px[o + 1] = px[o + 2] = row[x * 2];
-        px[o + 3] = row[x * 2 + 1];
+        dest[o] = dest[o + 1] = dest[o + 2] = samples[x * 2];
+        dest[o + 3] = samples[x * 2 + 1];
       } else if (colorType === 3) {
-        const idx = row[x];
-        px[o] = palette[idx * 3];
-        px[o + 1] = palette[idx * 3 + 1];
-        px[o + 2] = palette[idx * 3 + 2];
-        px[o + 3] = trns && idx < trns.length ? trns[idx] : 255;
+        const idx = samples[x];
+        dest[o] = palette[idx * 3];
+        dest[o + 1] = palette[idx * 3 + 1];
+        dest[o + 2] = palette[idx * 3 + 2];
+        dest[o + 3] = trns && idx < trns.length ? trns[idx] : 255;
+      }
+    }
+  }
+  const px = Buffer.alloc(width * height * 4);
+  if (interlace === 0) {
+    const r = unfilterRows(0, height, rowBytes(width));
+    for (let y = 0; y < height; y++) expandRow(r.rows[y], width, px, y * width * 4);
+  } else {
+    // Adam7: (xStart, yStart, xStep, yStep).
+    const passes = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
+    let p = 0;
+    for (let i = 0; i < 7; i++) {
+      const xs = passes[i][0], ys = passes[i][1], xstep = passes[i][2], ystep = passes[i][3];
+      const pw = Math.ceil((width - xs) / xstep);
+      const ph = Math.ceil((height - ys) / ystep);
+      if (pw <= 0 || ph <= 0) continue;
+      const r = unfilterRows(p, ph, rowBytes(pw));
+      p = r.next;
+      const tmp = Buffer.alloc(pw * ph * 4);
+      for (let y = 0; y < ph; y++) expandRow(r.rows[y], pw, tmp, y * pw * 4);
+      for (let y = 0; y < ph; y++) {
+        for (let x = 0; x < pw; x++) {
+          const s = (y * pw + x) * 4;
+          const d = ((ys + y * ystep) * width + (xs + x * xstep)) * 4;
+          px[d] = tmp[s]; px[d + 1] = tmp[s + 1]; px[d + 2] = tmp[s + 2]; px[d + 3] = tmp[s + 3];
+        }
       }
     }
   }
@@ -416,33 +514,77 @@ function encodeBest(img) {
 }
 
 // -------------------------------------------------------------------- main ---
+// Collect every *.png under `dir`, recursively, as { full, rel } pairs
+// (rel is the path relative to the input root, mirrored in /output).
+function collectInputs(dir) {
+  const out = [];
+  (function walk(d, relBase) {
+    const names = fs.readdirSync(d, { withFileTypes: true });
+    names.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+    for (let i = 0; i < names.length; i++) {
+      const e = names[i];
+      const full = path.join(d, e.name);
+      const rel = relBase ? path.join(relBase, e.name) : e.name;
+      if (e.isDirectory()) walk(full, rel);
+      else if (e.isFile() && e.name.toLowerCase().endsWith('.png')) out.push({ full: full, rel: rel });
+    }
+  })(dir, '');
+  return out;
+}
+
 function main() {
-  const inputDir = process.argv[2] || process.env.MAKEFUN_INPUT_DIR || '/input';
+  const inputArg = process.argv[2] || process.env.MAKEFUN_INPUT_DIR || '/input';
   const outputDir = process.argv[3] || process.env.MAKEFUN_OUTPUT_DIR || '/output';
   fs.mkdirSync(outputDir, { recursive: true });
 
   let inputs = [];
-  const st = fs.statSync(inputDir);
-  if (st.isFile()) {
-    inputs = [inputDir];
-  } else {
-    inputs = fs.readdirSync(inputDir)
-      .filter(function (f) { return f.toLowerCase().endsWith('.png'); })
-      .sort()
-      .map(function (f) { return path.join(inputDir, f); });
+  try {
+    const st = fs.statSync(inputArg);
+    if (st.isFile()) {
+      inputs = [{ full: inputArg, rel: path.basename(inputArg) }];
+    } else {
+      inputs = collectInputs(inputArg);
+    }
+  } catch (err) {
+    console.error('png-squeeze: cannot read input ' + inputArg + ': ' + err.message);
   }
   if (inputs.length === 0) {
-    console.error('png-squeeze: no PNG input found in ' + inputDir);
-    process.exit(1);
+    // Nothing to answer; exit 0 so one empty/mislaid input set cannot
+    // fail the whole run (the set scores 0 either way).
+    console.error('png-squeeze: no PNG input found in ' + inputArg);
+    return;
   }
 
   const t0 = Date.now();
+  let fallbacks = 0;
   for (let i = 0; i < inputs.length; i++) {
-    const inPath = inputs[i];
+    const inPath = inputs[i].full;
+    const rel = inputs[i].rel;
     const base = path.basename(inPath);
-    const img = decodePNG(fs.readFileSync(inPath));
-    const out = encodeBest(img);
-    const outPath = path.join(outputDir, base);
+    const outPath = path.join(outputDir, rel);
+    let raw;
+    try {
+      raw = fs.readFileSync(inPath);
+    } catch (err) {
+      console.error('png-squeeze: cannot read ' + inPath + ': ' + err.message);
+      fallbacks++;
+      continue;
+    }
+    let out;
+    let dims = '';
+    try {
+      const img = decodePNG(raw);
+      dims = ' ' + img.width + 'x' + img.height;
+      out = encodeBest(img);
+    } catch (err) {
+      // Never let one bad file kill the run: pass the original bytes
+      // through (a valid PNG, pixel-identical, just not smaller) and
+      // keep going with the rest of the set.
+      console.error('png-squeeze: ' + base + ' fell back to passthrough: ' + err.message);
+      out = raw;
+      fallbacks++;
+    }
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, out);
     // Aliases for a single-input run, so the checker finds the answer
     // under any of the usual names.
@@ -450,10 +592,12 @@ function main() {
       if (base !== 'output.png') fs.writeFileSync(path.join(outputDir, 'output.png'), out);
       if (base !== 'out.png') fs.writeFileSync(path.join(outputDir, 'out.png'), out);
     }
-    console.log('png-squeeze: ' + base + ' ' + img.width + 'x' + img.height +
-      ' in=' + fs.statSync(inPath).size + 'B out=' + out.length + 'B');
+    console.log('png-squeeze: ' + base + dims +
+      (out === raw ? ' passthrough' : '') +
+      ' in=' + raw.length + 'B out=' + out.length + 'B');
   }
-  console.log('png-squeeze: done ' + inputs.length + ' image(s) in ' + (Date.now() - t0) + 'ms');
+  console.log('png-squeeze: done ' + inputs.length + ' image(s) in ' + (Date.now() - t0) + 'ms' +
+    (fallbacks ? ' (' + fallbacks + ' passthrough)' : ''));
 }
 
 main();
